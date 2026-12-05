@@ -1,0 +1,3 @@
+PyQt5>=5.15
+SQLModel>=0.0.8
+uvicorn
