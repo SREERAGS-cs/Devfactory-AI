@@ -78,3 +78,37 @@ def render_workflow_panel(ws_session, container=None):
         )
         if last_error and any(v == "failed" for v in statuses.values()):
             st.error(last_error)
+
+        disc = ctx.discovery_report if ctx else None
+        if disc and statuses.get("coding") in ("running", "completed", "failed"):
+            rel_files = disc.get("relevant_files", [])
+            strat = "Modify Existing" if disc.get("strategy") == "modify_existing" else "Create New"
+            st.caption(
+                f"🔍 Discovery: {disc.get('analyzed_files_count', 0)} inspected • "
+                f"{len(rel_files)} relevant ({strat})"
+            )
+            for rf in rel_files[:3]:
+                st.caption(f"• `{rf['path']}` — {', '.join(rf.get('reasons', [])[:2])}")
+
+        trace = getattr(ctx, "execution_trace", None) or []
+        cycles = getattr(ctx, "correction_cycles", 0) or 0
+        handoff = getattr(ctx, "handoff_context", None)
+        if trace or cycles or handoff:
+            if cycles:
+                st.caption(f"🔁 Test/Debug Correction Cycles: {cycles}")
+            if handoff and statuses.get(handoff.get("target_stage")) == "running":
+                st.caption(
+                    f"↪ Handoff: {handoff.get('from_agent')} → {str(handoff.get('target_stage', '')).title()}"
+                )
+            with st.expander(f"Execution Trace ({len(trace)})", expanded=False):
+                for entry in trace[-6:]:
+                    test_flag = ""
+                    if entry.get("test_passed") is True:
+                        test_flag = " • tests: pass"
+                    elif entry.get("test_passed") is False:
+                        test_flag = " • tests: fail"
+                    handoff_txt = f" → {entry['handoff_to']}" if entry.get("handoff_to") else ""
+                    st.caption(
+                        f"#{entry.get('transition')} {str(entry.get('stage', '')).title()} "
+                        f"[{entry.get('status')}{handoff_txt}] • {entry.get('tool_calls', 0)} tools{test_flag}"
+                    )

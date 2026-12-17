@@ -3,10 +3,12 @@ from pathlib import Path
 import streamlit as st
 
 from backend.orchestrator.project_context import ProjectContext, REVIEW_TITLES, STAGE_ORDER
+from backend.services.request_classifier import classify_user_request
 from frontend.components.workflow_panel import render_workflow_panel
 from frontend.execution_manager import (
     drain_worker_events,
     is_worker_active,
+    run_single_agent_task,
     start_pipeline_worker,
 )
 from frontend.history_store import (
@@ -281,6 +283,72 @@ def _render_ai_factory(ws_path, ws_session):
 
     with col_chat:
         _render_conversation_panel(ws_path, ws_session, project_context, worker_running=worker_running)
+        if not worker_running:
+            _render_single_agent_panel(ws_path, ws_session, project_context)
+
+
+def _render_single_agent_panel(ws_path, ws_session, project_context):
+    with st.expander("🎯 Run Single Agent Independently", expanded=False):
+        agent_options = {a["key"]: f"{a['icon']} {a['name']}" for a in AGENTS}
+        selected_key = st.selectbox(
+            "Select Agent",
+            options=list(agent_options.keys()),
+            format_func=lambda k: agent_options[k],
+            key="single_agent_select",
+        )
+        single_task = st.text_input(
+            "Task Description",
+            key="single_agent_task_input",
+            placeholder="e.g., Run tests for attendance.py, or document this repository...",
+        )
+        if st.button("Run Selected Agent", key="btn_run_single_agent", use_container_width=True):
+            if not single_task.strip():
+                st.warning("Please enter a task description.")
+            else:
+                sid = ws_session.get("selected_session_id")
+                res, updated_ctx = run_single_agent_task(
+                    ws_path,
+                    selected_key,
+                    single_task.strip(),
+                    project_context=project_context,
+                    session_id=sid,
+                )
+                ws_session["project_context"] = updated_ctx
+                ws_session["last_single_agent_result"] = res.to_dict()
+                ws_session["last_single_agent_stage"] = selected_key
+                add_chat_message(ws_path, "user", f"[{agent_options[selected_key]}] {single_task.strip()}", session_id=sid)
+                summary_msg = res.output or res.reason or res.error or f"Completed with status: {res.status}"
+                add_chat_message(ws_path, "assistant", f"**{agent_options[selected_key]} ({res.status}):**\n\n{summary_msg}", session_id=sid)
+                refresh_workspace_history(ws_path)
+                st.rerun()
+
+        last_res = ws_session.get("last_single_agent_result")
+        if last_res:
+            status = last_res.get("status")
+            st.caption(f"Last independent run status: `{status}`")
+            if status == "needs_input" and last_res.get("questions"):
+                st.info("Clarification needed:\n" + "\n".join(f"- {q}" for q in last_res["questions"]))
+            elif status == "failed":
+                st.error(last_res.get("reason") or last_res.get("error") or "Agent failed.")
+            elif status == "handoff":
+                target = last_res.get("target_stage") or last_res.get("target_agent")
+                st.warning(f"Suggested handoff to **{target}**: {last_res.get('reason', '')}")
+                if target and st.button(f"Run Suggested Agent ({target})", key="btn_run_handoff_target"):
+                    sid = ws_session.get("selected_session_id")
+                    h_res, updated_ctx = run_single_agent_task(
+                        ws_path,
+                        target,
+                        last_res.get("reason") or "Continue from handoff",
+                        project_context=ws_session.get("project_context"),
+                        session_id=sid,
+                    )
+                    ws_session["project_context"] = updated_ctx
+                    ws_session["last_single_agent_result"] = h_res.to_dict()
+                    refresh_workspace_history(ws_path)
+                    st.rerun()
+            trace = last_res.get("tool_trace") or []
+            if trace:
+                st.caption(f"Tools executed ({len(trace)}): " + ", ".join(t.get("tool_name", "?") for t in trace))
 
 
 def _render_conversation_panel(ws_path, ws_session, project_context, worker_running=False):
@@ -463,6 +531,16 @@ def _render_conversation_panel(ws_path, ws_session, project_context, worker_runn
             _start_background_execution(ws_path, ws_session, session_id, project_context)
             return
 
+        # Classify request before starting a new software development workflow
+        classification = classify_user_request(idea)
+        if classification.intent != "DEVELOPMENT_REQUEST":
+            active_sid = ws_session.get("selected_session_id")
+            add_chat_message(ws_path, "user", idea, session_id=active_sid)
+            add_chat_message(ws_path, "assistant", classification.reply, session_id=active_sid)
+            refresh_workspace_history(ws_path)
+            st.rerun()
+            return
+
         ws_session["last_prompt"] = idea
         ws_session["review_stage"] = "requirements"
         reset_workflow_state(ws_session)
@@ -568,11 +646,28 @@ def _render_full_screen_stage_review(ws_path, ws_session, project_context):
             if deliverable:
                 st.markdown(deliverable)
         elif deliverable:
-            if stage == "coding" and created_files:
-                st.markdown("**Generated Workspace Files:**")
-                for f in created_files:
-                    st.success(f)
-                st.divider()
+            if stage == "coding":
+                disc = project_context.discovery_report if project_context else None
+                if disc:
+                    strat_label = "Modify Existing" if disc.get("strategy") == "modify_existing" else "Create New"
+                    st.markdown(
+                        f"**🔍 Repository Discovery:** Inspected `{disc.get('analyzed_files_count', 0)}` files "
+                        f"• Strategy: `{strat_label}`"
+                    )
+                    if disc.get("relevant_files"):
+                        for rf in disc["relevant_files"]:
+                            st.caption(f"• `{rf['path']}` (score={rf['score']}): {', '.join(rf.get('reasons', []))}")
+                    applied = disc.get("applied_changes") or {}
+                    if applied.get("modified"):
+                        st.info(f"Modified existing files: {', '.join(applied['modified'])}")
+                    if applied.get("created"):
+                        st.success(f"Created new files: {', '.join(applied['created'])}")
+                if created_files:
+                    st.markdown("**Generated Workspace Files:**")
+                    for f in created_files:
+                        st.success(f)
+                if disc or created_files:
+                    st.divider()
             st.markdown(deliverable)
         else:
             st.info(f"No deliverable generated yet for {stage_meta['full_name']}.")

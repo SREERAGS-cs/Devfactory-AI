@@ -97,7 +97,7 @@ def start_pipeline_worker(workspace_path, session_id, project_context):
         sid = worker.session_id
         ctx = worker.context
         last_persisted_status = {}
-        factory = SoftwareFactory(workspace_path=ws_path)
+        factory = SoftwareFactory(workspace_path=ws_path, agentic_mode=True)
 
         def on_stage_update(stage_key, status, payload):
             if status == "completed":
@@ -251,3 +251,22 @@ def drain_worker_events(workspace_path, ws_session):
         clear_finished_worker(workspace_path, sid)
 
     return changed, pipeline_outcome
+
+
+def run_single_agent_task(
+    workspace_path,
+    stage_or_agent,
+    task,
+    project_context=None,
+    session_id=None,
+):
+    """
+    Execute a single agent independently via `SoftwareFactory.run_agent_task()`
+    without resetting or corrupting existing workspace context or history.
+    """
+    ctx = project_context if project_context is not None else ProjectContext(initial_prompt=task)
+    factory = SoftwareFactory(workspace_path=workspace_path, agentic_mode=True)
+    result = factory.run_agent_task(stage_or_agent, task, project_context=ctx)
+    if session_id is not None:
+        save_project_context(session_id, ctx.to_dict())
+    return result, ctx
